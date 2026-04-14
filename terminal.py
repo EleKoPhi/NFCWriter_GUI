@@ -5,9 +5,11 @@ from PyQt5.QtWidgets import QMessageBox, QInputDialog
 from PyQt5.QtWidgets import QApplication, QWidget, QInputDialog, QLineEdit
 
 import os
+import sqlite3
 import serial.tools.list_ports
 import random
 import time
+from datetime import datetime
 
 reply_time = 0.1
 unknown_txt = "unknown"
@@ -55,6 +57,7 @@ class Terminal(QObject):
     msg = None
 
     user_name = "???"
+    db_path = None
 
     @staticmethod
     def handle_serial_input(stream):
@@ -62,6 +65,8 @@ class Terminal(QObject):
 
     def __init__(self):
         super(Terminal, self).__init__()
+        self.db_path = os.path.join(os.path.dirname(__file__), "cards.sqlite3")
+        self.init_database()
 
     def __del__(self):
         None
@@ -71,9 +76,123 @@ class Terminal(QObject):
         self.system_output = txt
         self.UpdateUi.emit()
 
+    def init_database(self):
+        with sqlite3.connect(self.db_path) as con:
+            cur = con.cursor()
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cards (
+                    card_id TEXT PRIMARY KEY,
+                    card_name TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS topups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    card_id TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    credit_after INTEGER,
+                    topup_type TEXT NOT NULL DEFAULT 'Normal',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(card_id) REFERENCES cards(card_id)
+                )
+                """
+            )
+            cur.execute("PRAGMA table_info(topups)")
+            columns = [row[1] for row in cur.fetchall()]
+            if "topup_type" not in columns:
+                cur.execute("ALTER TABLE topups ADD COLUMN topup_type TEXT NOT NULL DEFAULT 'Normal'")
+            con.commit()
+
+    def get_card_name(self, card_id):
+        with sqlite3.connect(self.db_path) as con:
+            cur = con.cursor()
+            cur.execute("SELECT card_name FROM cards WHERE card_id = ?", (str(card_id),))
+            row = cur.fetchone()
+            if row is None:
+                return None
+            return row[0]
+
+    def set_card_name(self, card_id, card_name):
+        timestamp = datetime.now().isoformat(timespec="seconds")
+        with sqlite3.connect(self.db_path) as con:
+            cur = con.cursor()
+            cur.execute(
+                """
+                INSERT INTO cards(card_id, card_name, created_at)
+                VALUES(?, ?, ?)
+                ON CONFLICT(card_id) DO UPDATE SET card_name=excluded.card_name
+                """,
+                (str(card_id), str(card_name), timestamp),
+            )
+            con.commit()
+
+    def log_topup(self, card_id, amount, credit_after, topup_type="Normal"):
+        timestamp = datetime.now().isoformat(timespec="seconds")
+        with sqlite3.connect(self.db_path) as con:
+            cur = con.cursor()
+            cur.execute(
+                """
+                INSERT INTO topups(card_id, amount, credit_after, topup_type, created_at)
+                VALUES(?, ?, ?, ?, ?)
+                """,
+                (str(card_id), float(amount), int(credit_after), str(topup_type), timestamp),
+            )
+            con.commit()
+
+    def get_topups(self, card_id=None, limit=200):
+        query = (
+            """
+            SELECT t.card_id, c.card_name, t.amount, t.credit_after, t.topup_type, t.created_at
+            FROM topups t
+            LEFT JOIN cards c ON c.card_id = t.card_id
+            """
+        )
+        params = []
+
+        if card_id is not None and str(card_id) not in ("", unknown_txt, "0"):
+            query += " WHERE t.card_id = ?"
+            params.append(str(card_id))
+
+        query += " ORDER BY t.id DESC LIMIT ?"
+        params.append(int(limit))
+
+        with sqlite3.connect(self.db_path) as con:
+            cur = con.cursor()
+            cur.execute(query, tuple(params))
+            return cur.fetchall()
+
+    def get_user_credit_overview(self, limit=500):
+        query = (
+            """
+            SELECT
+                c.card_id,
+                c.card_name,
+                t.credit_after,
+                t.created_at
+            FROM cards c
+            LEFT JOIN topups t ON t.id = (
+                SELECT t2.id
+                FROM topups t2
+                WHERE t2.card_id = c.card_id
+                ORDER BY t2.id DESC
+                LIMIT 1
+            )
+            ORDER BY c.card_name COLLATE NOCASE ASC, c.card_id ASC
+            LIMIT ?
+            """
+        )
+
+        with sqlite3.connect(self.db_path) as con:
+            cur = con.cursor()
+            cur.execute(query, (int(limit),))
+            return cur.fetchall()
+
     def setValue(self):
-        self.output("Set value to 50ct/unit")
-        self.credit_setting = 0.5
+        self.output("Set value to " + str(self.credit_setting) + " pro Kaffee")
         self.service = False
 
     def setValueService(self):
@@ -86,34 +205,56 @@ class Terminal(QObject):
 
     def connect_to_hardware(self):
         ports = serial.tools.list_ports.comports()
-        no_of_ports = len(ports)
+        self.hardware_connected = False
+        preferred_port = "COM8"
 
-        for port in ports:
+        if len(ports) == 0:
+            self.output("No serial ports found")
+            return
+
+        # Try the known reader port first to reduce scan time.
+        ordered_ports = sorted(
+            ports,
+            key=lambda p: 0 if str(p.device).upper() == preferred_port else 1,
+        )
+
+        for port in ordered_ports:
             log = "Connect to: " + port.device
             self.output(log)
 
             try:
-                self.SerialConnection = serial.Serial(ports[no_of_ports - 1].device, timeout=1, baudrate=115200)
-                self.SerialConnection.flushInput()
-                self.SerialConnection.flushOutput()
-                self.SerialConnection.write(b'ping')
-                time.sleep(reply_time)
-                self.serial_reply = self.handle_serial_input(self.SerialConnection.readline())
+                candidate = serial.Serial(
+                    port.device,
+                    timeout=0.25,
+                    write_timeout=0.25,
+                    baudrate=115200,
+                )
+                candidate.reset_input_buffer()
+                candidate.reset_output_buffer()
 
-                log = "Received: " + self.serial_reply
+                self.serial_reply = b""
+                for _ in range(2):
+                    candidate.write(b'ping')
+                    time.sleep(0.03)
+                    self.serial_reply = self.handle_serial_input(candidate.readline())
+                    if self.serial_reply == b"pong":
+                        break
+
+                log = "Received: " + self.serial_reply.decode('utf-8', errors='ignore')
                 self.output(log)
 
-            except:
-                log = "Can't connect to port: " + str(port)
-                self.output(log)
+                if self.serial_reply == b"pong":
+                    log = "Card reader found on port: " + port.device
+                    self.output(log)
+                    self.SerialConnection = candidate
+                    self.hardware_connected = True
+                    break
 
-            if self.serial_reply == b"pong":
-                log = "Card reader found on port: " + port.device
-                self.output(log)
-                self.hardware_connected = True
-                break
+                candidate.close()
 
-            no_of_ports -= 1
+            except Exception as err:
+                log = "Can't connect to port: " + str(port) + " (" + str(err) + ")"
+                self.output(log)
 
     def request_command(self, command):
         self.SerialConnection.flushOutput()
@@ -167,6 +308,9 @@ class Terminal(QObject):
             self.output(self.serial_reply)
 
             if str(self.serial_reply).endswith("_0'"):
+                if self.ActiveCardId != unknown_txt:
+                    topup_type = "Service" if self.service else "Normal"
+                    self.log_topup(self.ActiveCardId, self.value, credit, topup_type)
                 self.output("Write OK!")
                 self.is_checking = True
                 return True
@@ -236,6 +380,11 @@ class Terminal(QObject):
                     if len(split_information) != 3 or information.startswith("0_"):
                         continue
                     self.ActiveCardId = split_information[0]
+                    stored_name = self.get_card_name(self.ActiveCardId)
+                    if stored_name is None:
+                        self.ActiveCardIdName = unknown_txt
+                    else:
+                        self.ActiveCardIdName = stored_name
 
                     self.ActiveCardCredit_1 = split_information[1]
 
