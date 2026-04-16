@@ -135,14 +135,14 @@
               <enum>QFrame::Box</enum>
              </property>
              <property name="text">
-              <string>Credit Page 1</string>
+              <string>Guthaben Seite 1</string>
              </property>
             </widget>
            </item>
            <item alignment="Qt::AlignHCenter">
             <widget class="QPushButton" name="Reset_Credit_1">
              <property name="text">
-              <string>Reset Page 1</string>
+              <string>Seite 1 zurücksetzen</string>
              </property>
             </widget>
            </item>
@@ -171,14 +171,14 @@
               <enum>QFrame::Box</enum>
              </property>
              <property name="text">
-              <string>Credit Page 2</string>
+              <string>Guthaben Seite 2</string>
              </property>
             </widget>
            </item>
            <item alignment="Qt::AlignHCenter">
             <widget class="QPushButton" name="Reset_Credit_2">
              <property name="text">
-              <string>Reset Page 2</string>
+              <string>Seite 2 zurücksetzen</string>
              </property>
             </widget>
            </item>

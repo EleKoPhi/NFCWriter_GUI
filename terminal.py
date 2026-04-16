@@ -6,6 +6,7 @@ from PyQt5.QtWidgets import QApplication, QWidget, QInputDialog, QLineEdit
 
 import os
 import sqlite3
+import serial
 import serial.tools.list_ports
 import random
 import time
@@ -13,6 +14,13 @@ import threading
 import hashlib
 from datetime import datetime
 from config import terminal_config, save_terminal_config
+from protocol_utils import (
+    build_init_card_command,
+    build_reset_credit_command,
+    build_set_mill_config_command,
+    build_write_credit_command,
+    parse_card_info_response,
+)
 
 reply_time = 0.1
 unknown_txt = "unknown"
@@ -42,6 +50,7 @@ class Terminal(QObject):
 
     ActiveCardId = unknown_txt
     ActiveCardIdName = unknown_txt
+    ActiveCardUidHex = ""
 
     hardware_connected = False
 
@@ -72,11 +81,68 @@ class Terminal(QObject):
     def handle_serial_input(stream):
         return stream.replace(b"\r", b"").replace(b"\n", b"")
 
+    @staticmethod
+    def _sanitize_serial_text(text):
+        return str(text or "").replace("\r", "").replace("\n", "").strip()
+
     def _debug(self, text):
         if not DEBUG_MILL_LOGS:
             return
         msg = "[DBG] " + str(text)
         print(msg)
+
+    def _write_line(self, connection, text):
+        payload = text if isinstance(text, bytes) else str(text).encode("utf-8")
+        if not payload.endswith(b"\n"):
+            payload += b"\n"
+        connection.write(payload)
+
+    def _read_line(self, connection, timeout=None):
+        old_timeout = connection.timeout
+        if timeout is not None:
+            connection.timeout = timeout
+        try:
+            raw = connection.readline()
+            if not raw:
+                return ""
+            return self._sanitize_serial_text(raw.decode("utf-8", errors="ignore"))
+        finally:
+            if timeout is not None:
+                connection.timeout = old_timeout
+
+    def _probe_terminal(self, connection, pong_timeout=0.2, followup_timeout=0.25):
+        self._write_line(connection, "ping")
+        pong = self._read_line(connection, timeout=pong_timeout)
+        if pong != "pong":
+            return False
+        self._write_line(connection, "Noop")
+        self._read_line(connection, timeout=followup_timeout)
+        return True
+
+    def _mark_connection_lost(self, reason):
+        message = self._sanitize_serial_text(reason) or "Terminal-Verbindung verloren"
+        self._debug("serial connection lost: " + message)
+
+        with self._serial_lock:
+            if self.SerialConnection is not None:
+                try:
+                    self.SerialConnection.close()
+                except Exception:
+                    pass
+            self.SerialConnection = None
+            self.hardware_connected = False
+
+        self._set_no_card_state()
+        self.system_output = message
+        self.UpdateUi.emit()
+
+    def _set_no_card_state(self):
+        self.card_is_present = False
+        self.ActiveCardId = unknown_txt
+        self.ActiveCardCredit_1 = unknown_no
+        self.ActiveCardIdName = unknown_txt
+        self.ActiveCardUidHex = ""
+        self.show_reset = False
 
     def set_default_mill_config(self) -> bool:
         """Write default MillControl WiFi/auth config to terminal EEPROM."""
@@ -84,7 +150,11 @@ class Terminal(QObject):
             self._debug("set_default_mill_config: no serial connection")
             return False
 
-        cmd = f"SetMillConfig_{MILL_DEFAULT_SSID}_{MILL_DEFAULT_PW}_{MILL_DEFAULT_KEY}".encode("utf-8")
+        cmd = build_set_mill_config_command(
+            MILL_DEFAULT_SSID,
+            MILL_DEFAULT_PW,
+            MILL_DEFAULT_KEY,
+        )
         self._debug("set_default_mill_config: start")
 
         try:
@@ -95,16 +165,14 @@ class Terminal(QObject):
 
                 self.SerialConnection.flushInput()
                 self.SerialConnection.flushOutput()
-                self.SerialConnection.write(b"ping")
-                self.SerialConnection.timeout = 0.4
+                self._write_line(self.SerialConnection, "ping")
 
                 pong_ok = False
                 deadline = time.time() + 3.0
                 while time.time() < deadline:
-                    raw = self.SerialConnection.readline()
-                    if not raw:
+                    text = self._read_line(self.SerialConnection, timeout=0.4)
+                    if not text:
                         continue
-                    text = raw.decode("utf-8", errors="ignore").strip()
                     self._debug("set_default_mill_config: handshake recv='" + text + "'")
                     if text == "pong":
                         pong_ok = True
@@ -114,16 +182,15 @@ class Terminal(QObject):
                     self._debug("set_default_mill_config: no pong")
                     return False
 
-                self.SerialConnection.write(cmd)
+                self._write_line(self.SerialConnection, cmd)
                 self._debug("set_default_mill_config: command sent")
 
-                self.SerialConnection.timeout = 3
-                resp = self.SerialConnection.readline()
-                text = resp.decode("utf-8", errors="ignore").strip() if resp else ""
+                text = self._read_line(self.SerialConnection, timeout=3)
                 self._debug("set_default_mill_config: recv='" + text + "'")
                 return text == "MILL_CONFIG_OK"
         except Exception as err:
             self._debug("set_default_mill_config: exception=" + str(err))
+            self._mark_connection_lost("Terminal-Verbindung verloren: " + str(err))
             return False
         finally:
             try:
@@ -180,13 +247,29 @@ class Terminal(QObject):
         if msg.startswith("MILL_RESET_INFO:FallbackBaseURL="):
             return "Verwende Fallback-Reset-API: " + msg.split("FallbackBaseURL=", 1)[1]
         if msg.startswith("MILL_LOG_INFO:PingCodeFallback="):
-            return "MillControl-Ping (Fallback): HTTP " + msg.split("PingCodeFallback=", 1)[1]
+            code = msg.split("PingCodeFallback=", 1)[1]
+            if code.startswith("-"):
+                return "MillControl-Ping (Fallback) ohne verwertbare HTTP-Antwort"
+            return "MillControl-Ping (Fallback): HTTP " + code
         if msg.startswith("MILL_RESET_INFO:PingCodeFallback="):
-            return "MillControl-Reset-Ping (Fallback): HTTP " + msg.split("PingCodeFallback=", 1)[1]
+            code = msg.split("PingCodeFallback=", 1)[1]
+            if code.startswith("-"):
+                return "MillControl-Reset-Ping (Fallback) ohne verwertbare HTTP-Antwort"
+            return "MillControl-Reset-Ping (Fallback): HTTP " + code
         if msg.startswith("MILL_LOG_INFO:PingCode="):
-            return "MillControl-Ping: HTTP " + msg.split("PingCode=", 1)[1]
+            code = msg.split("PingCode=", 1)[1]
+            if code.startswith("-"):
+                return "MillControl-Ping ohne verwertbare HTTP-Antwort"
+            return "MillControl-Ping: HTTP " + code
         if msg.startswith("MILL_RESET_INFO:PingCode="):
-            return "MillControl-Reset-Ping: HTTP " + msg.split("PingCode=", 1)[1]
+            code = msg.split("PingCode=", 1)[1]
+            if code.startswith("-"):
+                return "MillControl-Reset-Ping ohne verwertbare HTTP-Antwort"
+            return "MillControl-Reset-Ping: HTTP " + code
+        if msg.startswith("MILL_LOG_INFO:PingUnclearDirectLogs"):
+            return "Ping nicht eindeutig, Log-Abruf wird direkt versucht"
+        if msg.startswith("MILL_RESET_INFO:PingUnclearDirectReset"):
+            return "Ping nicht eindeutig, Reset wird direkt versucht"
         if msg.startswith("MILL_LOG_INFO:STA local=") or msg.startswith("MILL_RESET_INFO:STA local="):
             return "Netzwerkverbindung zu MillControl steht"
         if msg.startswith("MILL_LOG_ERROR:WiFiTimeout"):
@@ -203,6 +286,33 @@ class Terminal(QObject):
             return "Zeitüberschreitung beim Verbinden zum MillControl-WLAN" + (" (Status: " + status + ")" if status else "")
         if msg.startswith("MILL_RESET_ERROR:HTTP"):
             return "Mill-Logs konnten nicht zurückgesetzt werden (" + msg.split(":", 1)[1] + ")"
+        return msg
+
+    @staticmethod
+    def humanize_terminal_message(text):
+        msg = str(text or "").strip()
+        if msg == "":
+            return ""
+        if msg.startswith("ERR|CARD_MISMATCH"):
+            return "Karte wurde gewechselt. Bitte dieselbe Karte erneut auflegen."
+        if msg == "ERR|NO_CARD":
+            return "Keine Karte erkannt. Bitte Karte erneut auflegen."
+        if msg == "ERR|READ_UID":
+            return "Kartendaten konnten nicht gelesen werden."
+        if msg.startswith("ERR|WRITE_STATUS|"):
+            parts = msg.split("|")
+            status = parts[2] if len(parts) > 2 else "?"
+            return "Schreiben auf Karte fehlgeschlagen (Status " + str(status) + ")."
+        if msg == "ERR|INVALID_CREDIT":
+            return "Ungültiger Credit-Wert."
+        if msg == "ERR|INIT_TIMEOUT":
+            return "Initialisierung abgebrochen: keine Karte innerhalb des Zeitlimits erkannt."
+        if msg.startswith("INIT_OK|"):
+            return "Karte erfolgreich initialisiert."
+        if msg.startswith("WRITE_OK|"):
+            return "Schreiben erfolgreich."
+        if msg.startswith("RESET_OK|"):
+            return "Karte erfolgreich zurückgesetzt."
         return msg
 
     def init_database(self):
@@ -622,7 +732,8 @@ class Terminal(QObject):
                 c.card_id,
                 c.card_name,
                 t.credit_after,
-                t.created_at
+                t.created_at,
+                t.topup_type
             FROM cards c
             LEFT JOIN topups t ON t.id = (
                 SELECT t2.id
@@ -699,18 +810,19 @@ class Terminal(QObject):
                     candidate.reset_input_buffer()
                     candidate.reset_output_buffer()
 
-                    self.serial_reply = b""
+                    self.serial_reply = ""
                     for _ in range(2):
-                        candidate.write(b'ping')
+                        candidate.reset_input_buffer()
+                        candidate.reset_output_buffer()
                         time.sleep(0.02)
-                        self.serial_reply = self.handle_serial_input(candidate.readline())
-                        if self.serial_reply == b"pong":
+                        if self._probe_terminal(candidate, pong_timeout=0.2, followup_timeout=0.2):
+                            self.serial_reply = "pong"
                             break
 
-                    log = "Received: " + self.serial_reply.decode('utf-8', errors='ignore')
+                    log = "Received: " + str(self.serial_reply)
                     self.output(log)
 
-                    if self.serial_reply == b"pong":
+                    if self.serial_reply == "pong":
                         log = "Card reader found on port: " + port.device
                         self.output(log)
                         self.SerialConnection = candidate
@@ -740,26 +852,12 @@ class Terminal(QObject):
                 try:
                     self.SerialConnection.flushInput()
                     self.SerialConnection.flushOutput()
-                    self.SerialConnection.timeout = 0.12
-                    self.SerialConnection.write(b"ping")
-
-                    pong_ok = False
-                    deadline = time.time() + 0.5
-                    while time.time() < deadline:
-                        raw = self.SerialConnection.readline()
-                        if not raw:
-                            continue
-                        probe = self.handle_serial_input(raw)
-                        txt = probe.decode('utf-8', errors='ignore')
-                        self._debug("ensure_hardware_connection: probe='" + txt + "'")
-                        if probe == b"pong":
-                            pong_ok = True
-                            break
-
-                    if pong_ok:
+                    if self._probe_terminal(self.SerialConnection, pong_timeout=0.12, followup_timeout=0.18):
+                        self._debug("ensure_hardware_connection: probe='pong'")
                         return True
                 except Exception as err:
                     self._debug("ensure_hardware_connection: probe failed=" + str(err))
+                    self._mark_connection_lost("Terminal-Verbindung verloren: " + str(err))
                 finally:
                     try:
                         self.SerialConnection.timeout = old_timeout
@@ -780,42 +878,44 @@ class Terminal(QObject):
             raise RuntimeError("SerialConnection is None")
         self.SerialConnection.flushOutput()
         self.SerialConnection.flushInput()
-        self.SerialConnection.write(command)
+        self._write_line(self.SerialConnection, command)
 
     def handle_command(self, command):
         with self._serial_lock:
             if self.SerialConnection is None:
                 self.hardware_connected = False
                 self.output("Serial connection not available")
-                return b""
+                return ""
 
-            check = True
-            counter = 0
-            while check:
-                self.request_command(b'ping')
-                time.sleep(reply_time)
-                self.serial_reply = self.handle_serial_input(self.SerialConnection.readline())
+            try:
+                self.request_command("ping")
+                pong = self._read_line(self.SerialConnection, timeout=0.4)
+                if pong != "pong":
+                    self._mark_connection_lost("Synchronize serial connection failed")
+                    return ""
 
-                if self.serial_reply == b'pong':
-                    self.output("Connection Active")
-                    self.request_command(command)
-                    time.sleep(reply_time)
-                    self.serial_reply = self.handle_serial_input(self.SerialConnection.readline())
-                    check = False
-                else:
-                    time.sleep(1)
-                    counter += 1
-                    self.output("Synchronize serial connection and retry")
-                    if counter > 5:
-                        self.output("Synchronize serial connection failed")
-                        break
-
-            return self.serial_reply
+                self.output("Connection Active")
+                self.request_command(command)
+                self.serial_reply = self._read_line(self.SerialConnection, timeout=max(reply_time, 0.25))
+                return self.serial_reply
+            except Exception as err:
+                self._mark_connection_lost("Terminal-Verbindung verloren: " + str(err))
+                return ""
 
     def trigger_ui_update(self):
         self.UpdateUi.emit()
 
+    def read_card_snapshot(self):
+        response = self.handle_command("GetCardInformationV2")
+        snapshot = parse_card_info_response(response)
+        if snapshot is None:
+            return None
+        return snapshot
+
     def write_to_chip(self):
+        if not self.card_is_present or self.ActiveCardUidHex == "":
+            self.output("Keine Karte erkannt. Bitte Karte erneut auflegen.")
+            return False
 
         self.is_checking = False
         self.output("Write new credit to chip")
@@ -829,66 +929,55 @@ class Terminal(QObject):
             credit_delta = int(self.value / active_price)
             credit = int(self.ActiveCardCredit_1) + credit_delta
 
-        cmd = (str(self.page_setting) + "_WriteCredit_" + str(credit)).encode('utf-8')
-        counter = 0
+        cmd = build_write_credit_command(self.ActiveCardUidHex, credit)
+        self.serial_reply = self.handle_command(cmd)
 
-        while True:
+        if str(self.serial_reply).startswith("WRITE_OK|"):
+            if self.ActiveCardId != unknown_txt:
+                topup_type = "Service" if self.service else "Normal"
+                self.log_topup(self.ActiveCardId, self.value, credit, topup_type, credit_delta)
+            self.ActiveCardCredit_1 = int(credit)
+            self.output("Write OK!")
+            self.is_checking = True
+            return True
 
-            self.serial_reply = self.handle_command(cmd)
-            self.output(self.serial_reply)
-
-            if str(self.serial_reply).endswith("_0'"):
-                if self.ActiveCardId != unknown_txt:
-                    topup_type = "Service" if self.service else "Normal"
-                    self.log_topup(self.ActiveCardId, self.value, credit, topup_type, credit_delta)
-                self.output("Write OK!")
-                self.is_checking = True
-                return True
-            else:
-                self.output("Writing to card...")
-                counter += 1
-
-            if counter >= 5:
-                self.output("Write not OK!")
-                self.is_checking = True
-                return False
+        self.output(self.humanize_terminal_message(self.serial_reply) or "Write not OK!")
+        self.is_checking = True
+        return False
 
     def reset(self):
+        if not self.card_is_present or self.ActiveCardUidHex == "":
+            self.output("Keine Karte erkannt. Bitte Karte erneut auflegen.")
+            return False
+
         self.is_checking = False
 
         if self.show_reset:
-            self.output("Initialize unkown chip")
+            self.output("Karte initialisieren")
             self.card_init()
             return
 
-        self.output("Reset Page")
+        self.output("Page zurücksetzen")
         time.sleep(0.5)
 
-        counter = 0
+        self.serial_reply = self.handle_command(
+            build_reset_credit_command(self.ActiveCardUidHex)
+        )
+        if str(self.serial_reply).startswith("RESET_OK|"):
+            self.ActiveCardCredit_1 = 0
+            self.output("Zurücksetzen erfolgreich.")
+            self.is_checking = True
+            return True
 
-        while True:
-
-            self.serial_reply = self.handle_command(b'5_Reset')
-            self.output(self.serial_reply)
-
-            if str(self.serial_reply).endswith("_0'"):
-                self.output("Write OK!")
-                self.is_checking = True
-                return True
-            else:
-                self.output("Writing to card...")
-                counter += 1
-
-            if counter >= 5:
-                self.output("Write not OK!")
-                self.is_checking = True
-                return False
+        self.output(self.humanize_terminal_message(self.serial_reply) or "Write not OK!")
+        self.is_checking = True
+        return False
 
     def card_init(self):
         self.is_checking = False
         time.sleep(0.5)
-        self.serial_reply = self.handle_command(b'Init')
-        print(self.serial_reply)
+        self.serial_reply = self.handle_command(build_init_card_command())
+        self.output(self.humanize_terminal_message(self.serial_reply))
         self.is_checking = True
 
     @staticmethod
@@ -1006,13 +1095,40 @@ class Terminal(QObject):
                 )
             return self._lines_signature(latest_lines)
 
-    def fetch_mill_logs(self, retry_on_wifi_timeout=True, retry_on_http_error=True) -> list:
-        """Fetch logs from MillControl via Terminal. Returns list of raw log lines."""
+    def fetch_mill_logs(self, retry_on_wifi_timeout=True, retry_on_http_error=True, progress=None) -> list:
+        """Fetch logs from MillControl via Terminal. Returns list of raw log lines.
+
+        progress: optional callable(str) that receives user-friendly German status messages.
+        """
+        def _prog(msg):
+            if progress:
+                progress(msg)
+
         self.last_mill_error = ""
         self._debug("fetch_mill_logs: start")
         self._debug("fetch_mill_logs: hardware_connected=" + str(self.hardware_connected))
         self._debug("fetch_mill_logs: serial_ready=" + str(self.SerialConnection is not None))
 
+        def _extract_http_code(reason_text):
+            text = str(reason_text or "")
+            prefix = "MILL_LOG_ERROR:HTTP"
+            if not text.startswith(prefix):
+                return None
+            tail = text[len(prefix):]
+            code_chars = []
+            for ch in tail:
+                if ch in "-0123456789":
+                    code_chars.append(ch)
+                else:
+                    break
+            if len(code_chars) == 0:
+                return None
+            try:
+                return int("".join(code_chars))
+            except ValueError:
+                return None
+
+        _prog("Verbindung zum Terminal wird geprüft…")
         if not self.ensure_hardware_connection():
             self.output("Kein Terminal verbunden")
             self.last_mill_error = "Kein Terminal verbunden"
@@ -1021,7 +1137,7 @@ class Terminal(QObject):
 
         self.is_checking = False
         self.output("Verbinde mit MillControl...")
-        time.sleep(0.3)
+        _prog("Terminal verbunden – Anfrage wird gesendet…")
 
         lines = []
         last_error = ""
@@ -1039,7 +1155,7 @@ class Terminal(QObject):
                 self.SerialConnection.flushOutput()
                 self._debug("fetch_mill_logs: serial buffers flushed")
 
-                self.SerialConnection.write(b"ping")
+                self._write_line(self.SerialConnection, "ping")
                 self._debug("fetch_mill_logs: sent ping")
 
                 # Wait explicitly for pong, then send FetchMillLogs.
@@ -1063,7 +1179,8 @@ class Terminal(QObject):
                     self.is_checking = True
                     return []
 
-                self.SerialConnection.write(b"FetchMillLogs")
+                _prog("Terminal antwortet – Verbindung zu MillControl wird aufgebaut…")
+                self._write_line(self.SerialConnection, "FetchMillLogs")
                 self._debug("fetch_mill_logs: sent FetchMillLogs")
 
                 # Read lines until MILL_LOG_END or timeout (60 s for WiFi connect + fetch)
@@ -1093,13 +1210,17 @@ class Terminal(QObject):
                         break
                     if text == "MILL_LOG_START":
                         in_log = True
+                        _prog("MillControl verbunden – Daten werden übertragen…")
                         self._debug("fetch_mill_logs: log stream started")
                     elif text == "MILL_LOG_END":
+                        _prog("Übertragung abgeschlossen – Daten werden gespeichert…")
                         self._debug("fetch_mill_logs: log stream ended")
                         break
                     elif in_log and text:
                         if self.is_valid_mill_log_line(text):
                             lines.append(text)
+                            if len(lines) % 10 == 0:
+                                _prog("Daten werden übertragen… (" + str(len(lines)) + " Einträge bisher)")
                             if len(lines) <= 3:
                                 self._debug("fetch_mill_logs: sample log line=" + text)
                         else:
@@ -1138,17 +1259,28 @@ class Terminal(QObject):
             else:
                 self._debug("fetch_mill_logs: wifi timeout -> apply default config and retry once")
                 self.output("WiFiTimeout erkannt, setze Default-Mill-Konfiguration und versuche erneut...")
+                _prog("WLAN-Timeout – Standardkonfiguration wird gesetzt, erneuter Versuch…")
                 if self.set_default_mill_config():
-                    return self.fetch_mill_logs(retry_on_wifi_timeout=False, retry_on_http_error=retry_on_http_error)
+                    return self.fetch_mill_logs(
+                        retry_on_wifi_timeout=False,
+                        retry_on_http_error=retry_on_http_error,
+                        progress=progress,
+                    )
                 self._debug("fetch_mill_logs: default config failed")
                 self.output("Default-Mill-Konfiguration konnte nicht gesetzt werden")
                 self.last_mill_error = "Default-Mill-Konfiguration konnte nicht gesetzt werden"
 
-        if last_error.startswith("MILL_LOG_ERROR:HTTP-1") and retry_on_http_error:
-            self._debug("fetch_mill_logs: HTTP-1 -> retry once after short delay")
-            self.output("HTTP-1 erkannt, versuche Abruf erneut...")
+        http_error_code = _extract_http_code(last_error)
+        if http_error_code in (-1, -11) and retry_on_http_error:
+            self._debug("fetch_mill_logs: HTTP" + str(http_error_code) + " -> retry once after short delay")
+            self.output("HTTP" + str(http_error_code) + " erkannt, versuche Abruf erneut...")
+            _prog("Verbindungsfehler – Abruf wird wiederholt…")
             time.sleep(0.6)
-            return self.fetch_mill_logs(retry_on_wifi_timeout=False, retry_on_http_error=False)
+            return self.fetch_mill_logs(
+                retry_on_wifi_timeout=False,
+                retry_on_http_error=False,
+                progress=progress,
+            )
 
         if lines:
             current_sig = self._lines_signature(lines)
@@ -1161,6 +1293,7 @@ class Terminal(QObject):
                 self._debug("fetch_mill_logs: done")
                 return []
 
+            _prog("Daten werden in Datenbank gespeichert…")
             batch_id = datetime.now().isoformat(timespec="seconds")
             inserted_count = self._store_mill_consumption(lines, batch_id)
             self.output(f"{inserted_count} Einträge von MillControl importiert")
@@ -1201,7 +1334,7 @@ class Terminal(QObject):
                 self.SerialConnection.flushOutput()
                 self._debug("reset_mill_logs: serial buffers flushed")
 
-                self.SerialConnection.write(b"ping")
+                self._write_line(self.SerialConnection, "ping")
                 self._debug("reset_mill_logs: sent ping")
 
                 self.SerialConnection.timeout = 0.4
@@ -1223,7 +1356,7 @@ class Terminal(QObject):
                     self.is_checking = True
                     return
 
-                self.SerialConnection.write(b"ResetMillLogs")
+                self._write_line(self.SerialConnection, "ResetMillLogs")
                 self._debug("reset_mill_logs: sent ResetMillLogs")
 
                 self.SerialConnection.timeout = 60
@@ -1266,7 +1399,7 @@ class Terminal(QObject):
         self.is_checking = True
         self._debug("reset_mill_logs: done")
 
-    def get_mill_consumption(self, limit=500):
+    def get_mill_consumption(self, limit=500, batch_id=None):
         query = """
             SELECT
                 m.batch_id,
@@ -1280,13 +1413,45 @@ class Terminal(QObject):
                 m.imported_at
             FROM mill_consumption m
             LEFT JOIN cards c ON c.card_id = m.card_id
-            ORDER BY m.id DESC
-            LIMIT ?
         """
+        params = []
+        if batch_id is not None:
+            query += " WHERE m.batch_id = ?"
+            params.append(str(batch_id))
+        query += " ORDER BY m.id DESC LIMIT ?"
+        params.append(int(limit))
         with sqlite3.connect(self.db_path) as con:
             cur = con.cursor()
-            cur.execute(query, (int(limit),))
+            cur.execute(query, tuple(params))
             return cur.fetchall()
+
+    def get_mill_batches(self):
+        """Return list of (batch_id, imported_at) ordered newest first."""
+        with sqlite3.connect(self.db_path) as con:
+            cur = con.cursor()
+            cur.execute(
+                """
+                SELECT batch_id, MIN(imported_at) AS imported_at
+                FROM mill_consumption
+                GROUP BY batch_id
+                ORDER BY batch_id DESC
+                """
+            )
+            return cur.fetchall()
+
+    def delete_mill_batches(self, batch_ids):
+        """Delete mill_consumption rows for the given batch_ids. Returns deleted row count."""
+        if not batch_ids:
+            return 0
+        placeholders = ",".join(["?" for _ in batch_ids])
+        with sqlite3.connect(self.db_path) as con:
+            cur = con.cursor()
+            cur.execute(
+                "DELETE FROM mill_consumption WHERE batch_id IN (" + placeholders + ")",
+                list(batch_ids),
+            )
+            con.commit()
+            return cur.rowcount
 
     def reset_local_tables(self, table_names):
         allowed_tables = ["cards", "topups", "mill_consumption", "mill_resets"]
@@ -1332,38 +1497,38 @@ class Terminal(QObject):
             self.hardware_connected = False
 
     def run(self):
-
-        self.connect_to_hardware()
-
-        if self.hardware_connected:
-            self.is_running = True
-        else:
+        self.is_running = True
+        if not self.connect_to_hardware():
             self.output("Hardware not found - connected?")
 
         while self.is_running:
-            if self.is_checking:
-                self.loopfinished = False
-                if self.handle_command(b'IsNewCardPresent'):
-                    information = str(self.handle_command(b'GetCardInformation'))
-                    information = information.replace('b', "").replace('\'', "")
-                    split_information = information.split("_")
-                    if len(split_information) != 3 or information.startswith("0_"):
-                        continue
-                    self.ActiveCardId = split_information[0]
-                    stored_name = self.get_card_name(self.ActiveCardId)
-                    if stored_name is None:
-                        self.ActiveCardIdName = unknown_txt
+            try:
+                if not self.hardware_connected:
+                    self.ensure_hardware_connection()
+                    time.sleep(0.3)
+                    continue
+
+                if self.is_checking:
+                    self.loopfinished = False
+                    snapshot = self.read_card_snapshot()
+                    if snapshot is None:
+                        self.card_is_present_counter += 1
+                        if self.card_is_present_counter >= 3 and self.card_is_present:
+                            self._set_no_card_state()
+                            self.UpdateUi.emit()
                     else:
-                        self.ActiveCardIdName = stored_name
-
-                    self.ActiveCardCredit_1 = split_information[1]
-
-                    if int(self.ActiveCardCredit_1) == -1:
-                        self.show_reset = True
-                    else:
-                        self.show_reset = False
-
-                    self.UpdateUi.emit()
-                self.loopfinished = True
+                        self.card_is_present_counter = 0
+                        self.card_is_present = True
+                        self.ActiveCardId = str(snapshot.card_id)
+                        self.ActiveCardCredit_1 = int(snapshot.credit)
+                        self.ActiveCardUidHex = str(snapshot.uid_hex)
+                        stored_name = self.get_card_name(self.ActiveCardId)
+                        self.ActiveCardIdName = stored_name if stored_name is not None else unknown_txt
+                        self.show_reset = int(self.ActiveCardCredit_1) == -1
+                        self.UpdateUi.emit()
+                    self.loopfinished = True
+            except Exception as err:
+                self._mark_connection_lost("Terminal polling error: " + str(err))
+                time.sleep(0.5)
 
             time.sleep(0.1)

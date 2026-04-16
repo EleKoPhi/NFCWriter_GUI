@@ -1,3 +1,6 @@
 *.pyc
 *.vscode
 __pycache__
+cards.sqlite3
+cards.sqlite3-*
+terminal_config.json
