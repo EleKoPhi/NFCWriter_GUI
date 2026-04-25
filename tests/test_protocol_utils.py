@@ -7,7 +7,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from protocol_utils import (
+from src.protocol_utils import (
     build_init_card_command,
     build_reset_credit_command,
     build_set_mill_config_command,
